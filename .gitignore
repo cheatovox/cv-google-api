@@ -1,0 +1,55 @@
+# -----------------------------
+# Google / OAuth credentials
+# -----------------------------
+client_secret.json
+client_secret_*.json
+client_secrets*.json
+credentials.json
+credentials_*.json
+token.json
+token_*.json
+token*.json.*
+token*.tmp
+application_default_credentials.json
+*.pickle
+*.pkl
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# -----------------------------
+# Python
+# -----------------------------
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+*.py[cod]
+*.pyd
+*.egg-info/
+
+# -----------------------------
+# IDE / OS
+# -----------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# -----------------------------
+# Local app configuration
+# -----------------------------
+config.local.json
+settings.local.json
+.local/
+
+# -----------------------------
+# Temporary / generated files
+# -----------------------------
+*.log
+tmp/
+temp/
