@@ -202,12 +202,16 @@ def validate_upload_metadata(metadata: Any) -> dict[str, Any]:
         raise YouTubeClientError("A video title is required.")
     if len(title) > 100:
         raise YouTubeClientError("The video title cannot exceed 100 characters.")
+    if "<" in title or ">" in title:
+        raise YouTubeClientError("The video title cannot contain < or >.")
 
     description = str(metadata.get("description") or "")
-    if len(description) > 5000:
+    if len(description.encode("utf-8")) > 5000:
         raise YouTubeClientError(
-            "The video description cannot exceed 5,000 characters."
+            "The video description cannot exceed 5,000 UTF-8 bytes."
         )
+    if "<" in description or ">" in description:
+        raise YouTubeClientError("The video description cannot contain < or >.")
 
     raw_tags = metadata.get("tags", [])
     if not isinstance(raw_tags, list):
@@ -245,6 +249,14 @@ def validate_upload_metadata(metadata: Any) -> dict[str, Any]:
     if not isinstance(notify_subscribers, bool):
         raise YouTubeClientError("Notify subscribers must be true or false.")
 
+    default_language = str(metadata.get("default_language") or "").strip()
+    if default_language and (
+        len(default_language) > 20
+        or re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", default_language)
+        is None
+    ):
+        raise YouTubeClientError("The default language code is not valid.")
+
     return {
         "title": title,
         "description": description,
@@ -253,6 +265,7 @@ def validate_upload_metadata(metadata: Any) -> dict[str, Any]:
         "privacy_status": privacy_status,
         "made_for_kids": made_for_kids,
         "notify_subscribers": notify_subscribers,
+        "default_language": default_language,
     }
 
 
@@ -304,6 +317,8 @@ def upload_video(
             "selfDeclaredMadeForKids": normalized["made_for_kids"],
         },
     }
+    if normalized["default_language"]:
+        body["snippet"]["defaultLanguage"] = normalized["default_language"]
     media = media_factory(
         str(video_file),
         mimetype=mime_type,

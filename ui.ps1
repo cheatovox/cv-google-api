@@ -1,7 +1,11 @@
 [CmdletBinding()]
 param(
     # Constructs and disposes the form without contacting Google.
-    [switch]$SmokeTest
+    [switch]$SmokeTest,
+
+    [string]$DraftPath = '',
+
+    [switch]$OpenUploadDialog
 )
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -21,6 +25,10 @@ $script:UploadEventsPath = $null
 $script:UploadCancelPath = $null
 $script:UploadEventLineCount = 0
 $script:UploadedVideoUrl = $null
+$script:UploadDefaults = $null
+$script:LoadedDraftSourcePath = $null
+$script:LoadedDraftSourceSha256 = $null
+$script:LoadedDraftSourceSize = $null
 
 function ConvertTo-NativeArgument {
     param([AllowEmptyString()][string]$Argument)
@@ -96,6 +104,226 @@ function Show-UploadError {
     )
 }
 
+function Get-UploadDefaults {
+    $fallback = [PSCustomObject]@{
+        category_id = '20'
+        privacy_status = 'private'
+        made_for_kids = $false
+        notify_subscribers = $false
+        default_language = 'en'
+        tags = @('CheatoVox', 'Cheato Vox')
+        description = ''
+    }
+    $defaultsPath = Join-Path $PSScriptRoot 'upload.defaults.json'
+    if (-not (Test-Path -LiteralPath $defaultsPath -PathType Leaf)) { return $fallback }
+
+    try {
+        $loaded = Get-Content -Raw -LiteralPath $defaultsPath | ConvertFrom-Json -ErrorAction Stop
+        if ([string]$loaded.category_id -notmatch '^\d+$') { throw 'Invalid category ID.' }
+        if ([string]$loaded.privacy_status -notin @('private', 'unlisted', 'public')) { throw 'Invalid privacy.' }
+        if ($loaded.made_for_kids -isnot [bool] -or $loaded.notify_subscribers -isnot [bool]) { throw 'Invalid Boolean default.' }
+        return [PSCustomObject]@{
+            category_id = [string]$loaded.category_id
+            privacy_status = [string]$loaded.privacy_status
+            made_for_kids = [bool]$loaded.made_for_kids
+            notify_subscribers = [bool]$loaded.notify_subscribers
+            default_language = [string]$loaded.default_language
+            tags = @($loaded.tags | ForEach-Object { [string]$_ })
+            description = [string]$loaded.description
+        }
+    } catch {
+        return $fallback
+    }
+}
+
+function Get-Utf8ByteCount {
+    param([AllowEmptyString()][string]$Value)
+    return [System.Text.Encoding]::UTF8.GetByteCount($Value)
+}
+
+function Test-FullyQualifiedWindowsPath {
+    param([AllowEmptyString()][string]$Value)
+    return -not [string]::IsNullOrWhiteSpace($Value) -and (
+        $Value -match '^[A-Za-z]:[\\/]' -or
+        $Value -match '^\\\\[^\\/]+[\\/][^\\/]+'
+    )
+}
+
+function Assert-ExactObjectProperties {
+    param(
+        [Parameter(Mandatory = $true)]$Value,
+        [Parameter(Mandatory = $true)][string[]]$Expected,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if ($Value -isnot [PSCustomObject]) { throw "$Label must be a JSON object." }
+    $actual = @($Value.PSObject.Properties.Name | Sort-Object)
+    $expectedSorted = @($Expected | Sort-Object)
+    if (@(Compare-Object -ReferenceObject $expectedSorted -DifferenceObject $actual).Count -ne 0) {
+        throw "$Label contains missing or unsupported fields."
+    }
+}
+
+function Read-UploadDraft {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-FullyQualifiedWindowsPath $Path)) {
+        throw 'DraftPath must be fully qualified.'
+    }
+    $resolvedDraft = [System.IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $resolvedDraft -PathType Leaf)) {
+        throw "The upload draft does not exist: $resolvedDraft"
+    }
+    try {
+        $draft = Get-Content -Raw -LiteralPath $resolvedDraft | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw 'The upload draft is not valid JSON.'
+    }
+    Assert-ExactObjectProperties -Value $draft -Expected @('schemaVersion', 'source', 'metadata') -Label 'Upload draft'
+    if ($draft.schemaVersion -ne 1) { throw 'The upload draft schemaVersion must be 1.' }
+    Assert-ExactObjectProperties -Value $draft.source -Expected @('path', 'size', 'lastWriteTimeUtc', 'sha256') -Label 'Upload draft source'
+    Assert-ExactObjectProperties -Value $draft.metadata -Expected @(
+        'title', 'description', 'tags', 'category_id', 'privacy_status',
+        'made_for_kids', 'notify_subscribers', 'default_language'
+    ) -Label 'Upload draft metadata'
+
+    $sourcePath = [string]$draft.source.path
+    if (-not (Test-FullyQualifiedWindowsPath $sourcePath)) {
+        throw 'The upload draft source path must be fully qualified.'
+    }
+    $sourcePath = [System.IO.Path]::GetFullPath($sourcePath)
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw 'The upload draft source file no longer exists.'
+    }
+    $sourceFile = Get-Item -LiteralPath $sourcePath
+    if ([Int64]$draft.source.size -ne $sourceFile.Length) {
+        throw 'The upload draft source size no longer matches the video.'
+    }
+    $expectedHash = ([string]$draft.source.sha256).ToLowerInvariant()
+    if ($expectedHash -notmatch '^[a-f0-9]{64}$') {
+        throw 'The upload draft source SHA-256 is invalid.'
+    }
+    $actualHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -cne $expectedHash) {
+        throw 'The upload draft source SHA-256 no longer matches the video.'
+    }
+
+    $title = ([string]$draft.metadata.title).Trim()
+    if ([string]::IsNullOrWhiteSpace($title) -or $title.Length -gt 100 -or $title -match '[<>]') {
+        throw 'The upload draft title is invalid.'
+    }
+    $description = [string]$draft.metadata.description
+    if ((Get-Utf8ByteCount $description) -gt 5000 -or $description -match '[<>]') {
+        throw 'The upload draft description is invalid.'
+    }
+    if ($draft.metadata.tags -is [string] -or $draft.metadata.tags -isnot [System.Collections.IEnumerable]) {
+        throw 'The upload draft tags must be an array.'
+    }
+    $tags = New-Object System.Collections.Generic.List[string]
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($value in @($draft.metadata.tags)) {
+        $tag = ([string]$value).Trim()
+        if ($tag -match '[,<>]') { throw 'Upload draft tags cannot contain commas or angle brackets.' }
+        if (-not [string]::IsNullOrWhiteSpace($tag) -and $seen.Add($tag)) { $tags.Add($tag) }
+    }
+    if ($tags.Count -eq 0 -or (Get-UploadTagCharacterCount -Tags $tags.ToArray()) -gt 500) {
+        throw 'The upload draft tags are invalid.'
+    }
+    if ([string]$draft.metadata.category_id -notmatch '^\d+$') { throw 'The upload draft category is invalid.' }
+    if ([string]$draft.metadata.privacy_status -notin @('private', 'unlisted', 'public')) { throw 'The upload draft privacy is invalid.' }
+    if ($draft.metadata.made_for_kids -isnot [bool] -or $draft.metadata.notify_subscribers -isnot [bool]) {
+        throw 'The upload draft Boolean settings are invalid.'
+    }
+    $language = [string]$draft.metadata.default_language
+    if ($language -and $language -notmatch '^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$') {
+        throw 'The upload draft language is invalid.'
+    }
+
+    return [PSCustomObject]@{
+        draft_path = $resolvedDraft
+        source_path = $sourcePath
+        source_size = [Int64]$sourceFile.Length
+        source_sha256 = $expectedHash
+        title = $title
+        description = $description
+        tags = $tags.ToArray()
+        category_id = [string]$draft.metadata.category_id
+        privacy_status = [string]$draft.metadata.privacy_status
+        made_for_kids = [bool]$draft.metadata.made_for_kids
+        notify_subscribers = [bool]$draft.metadata.notify_subscribers
+        default_language = $language
+    }
+}
+
+function Apply-UploadDraft {
+    param([Parameter(Mandatory = $true)]$Draft)
+
+    $txtUploadFile.Text = $Draft.source_path
+    $txtUploadTitle.Text = $Draft.title
+    $txtUploadDescription.Text = $Draft.description
+    $txtUploadTags.Text = @($Draft.tags) -join ', '
+    Select-ComboItemByPrefix -ComboBox $cmbUploadCategory -Prefix "$($Draft.category_id) |"
+    Select-ComboItemByPrefix -ComboBox $cmbUploadPrivacy -Prefix (([string]$Draft.privacy_status).Substring(0, 1).ToUpperInvariant() + ([string]$Draft.privacy_status).Substring(1))
+    if ([string]::IsNullOrWhiteSpace($Draft.default_language)) {
+        $cmbUploadLanguage.SelectedIndex = 0
+    } else {
+        Select-ComboItemByPrefix -ComboBox $cmbUploadLanguage -Prefix "$($Draft.default_language) |"
+    }
+    $cmbUploadAudience.SelectedIndex = if ($Draft.made_for_kids) { 2 } else { 1 }
+    $chkNotifySubscribers.Checked = $Draft.notify_subscribers
+    $script:LoadedDraftSourcePath = $Draft.source_path
+    $script:LoadedDraftSourceSha256 = $Draft.source_sha256
+    $script:LoadedDraftSourceSize = $Draft.source_size
+    $lblUploadStatus.Text = 'Qwen draft loaded. Review every field before uploading.'
+    $lblUploadStatus.ForeColor = [System.Drawing.Color]::FromArgb(48, 87, 130)
+    $btnStartUpload.Enabled = $true
+}
+
+function Clear-UploadDraftForNewVideo {
+    param([Parameter(Mandatory = $true)][string]$NewVideoPath)
+
+    $script:LoadedDraftSourcePath = $null
+    $script:LoadedDraftSourceSha256 = $null
+    $script:LoadedDraftSourceSize = $null
+    Apply-UploadDefaults
+    $txtUploadFile.Text = $NewVideoPath
+    $txtUploadTitle.Text = [System.IO.Path]::GetFileNameWithoutExtension($NewVideoPath)
+    $lblUploadStatus.Text = 'Video changed. Generated metadata was cleared; review or regenerate it.'
+    $lblUploadStatus.ForeColor = [System.Drawing.Color]::DarkOrange
+}
+
+function Select-ComboItemByPrefix {
+    param(
+        [Parameter(Mandatory = $true)]$ComboBox,
+        [Parameter(Mandatory = $true)][string]$Prefix,
+        [int]$FallbackIndex = 0
+    )
+    for ($index = 0; $index -lt $ComboBox.Items.Count; $index++) {
+        if ([string]$ComboBox.Items[$index] -like "$Prefix*") {
+            $ComboBox.SelectedIndex = $index
+            return
+        }
+    }
+    $ComboBox.SelectedIndex = $FallbackIndex
+}
+
+function Apply-UploadDefaults {
+    $script:UploadDefaults = Get-UploadDefaults
+    $defaults = $script:UploadDefaults
+    $txtUploadDescription.Text = $defaults.description
+    $txtUploadTags.Text = @($defaults.tags) -join ', '
+    Select-ComboItemByPrefix -ComboBox $cmbUploadCategory -Prefix "$($defaults.category_id) |"
+    Select-ComboItemByPrefix -ComboBox $cmbUploadPrivacy -Prefix (([string]$defaults.privacy_status).Substring(0, 1).ToUpperInvariant() + ([string]$defaults.privacy_status).Substring(1))
+    if ([string]::IsNullOrWhiteSpace($defaults.default_language)) {
+        $cmbUploadLanguage.SelectedIndex = 0
+    } else {
+        Select-ComboItemByPrefix -ComboBox $cmbUploadLanguage -Prefix "$($defaults.default_language) |"
+    }
+    $cmbUploadAudience.SelectedIndex = if ($defaults.made_for_kids) { 2 } else { 1 }
+    $chkNotifySubscribers.Checked = $defaults.notify_subscribers
+    $lblUploadStatus.Text = 'Defaults applied. Review all fields before uploading.'
+    $lblUploadStatus.ForeColor = [System.Drawing.Color]::FromArgb(48, 87, 130)
+}
+
 function Set-UploadBusy {
     param([bool]$Busy)
 
@@ -106,8 +334,10 @@ function Set-UploadBusy {
     $txtUploadTags.Enabled = -not $Busy
     $cmbUploadCategory.Enabled = -not $Busy
     $cmbUploadPrivacy.Enabled = -not $Busy
+    $cmbUploadLanguage.Enabled = -not $Busy
     $cmbUploadAudience.Enabled = -not $Busy
     $chkNotifySubscribers.Enabled = -not $Busy
+    $btnApplyDefaults.Enabled = -not $Busy
     $btnStartUpload.Enabled = -not $Busy
     $btnCancelUpload.Enabled = $Busy
     $btnCloseUpload.Enabled = -not $Busy
@@ -228,6 +458,21 @@ function Start-SingleVideoUpload {
         Show-UploadError "The selected file exceeds YouTube's 256 GB limit."
         return
     }
+    if ($script:LoadedDraftSourcePath) {
+        if (-not [string]::Equals(
+            $videoPath,
+            [System.IO.Path]::GetFullPath($script:LoadedDraftSourcePath),
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -or [Int64]$fileInfo.Length -ne [Int64]$script:LoadedDraftSourceSize) {
+            Show-UploadError 'The selected video no longer matches the loaded metadata draft. Choose the draft video again or clear the generated metadata by browsing to another video.'
+            return
+        }
+        $currentHash = (Get-FileHash -LiteralPath $videoPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($currentHash -cne ([string]$script:LoadedDraftSourceSha256).ToLowerInvariant()) {
+            Show-UploadError 'The selected video contents changed after the metadata draft was loaded. Regenerate the draft before uploading.'
+            return
+        }
+    }
 
     $title = $txtUploadTitle.Text.Trim()
     if ([string]::IsNullOrWhiteSpace($title)) {
@@ -238,8 +483,16 @@ function Start-SingleVideoUpload {
         Show-UploadError 'The video title cannot exceed 100 characters.'
         return
     }
-    if ($txtUploadDescription.Text.Length -gt 5000) {
-        Show-UploadError 'The video description cannot exceed 5,000 characters.'
+    if ($title -match '[<>]') {
+        Show-UploadError 'The video title cannot contain angle brackets.'
+        return
+    }
+    if ((Get-Utf8ByteCount $txtUploadDescription.Text) -gt 5000) {
+        Show-UploadError 'The video description cannot exceed 5,000 UTF-8 bytes.'
+        return
+    }
+    if ($txtUploadDescription.Text -match '[<>]') {
+        Show-UploadError 'The video description cannot contain angle brackets.'
         return
     }
 
@@ -253,6 +506,10 @@ function Start-SingleVideoUpload {
         return
     }
     $categoryId = $Matches[1]
+    $defaultLanguage = ''
+    if ($cmbUploadLanguage.SelectedItem -match '^([A-Za-z0-9-]+)\s+\|') {
+        $defaultLanguage = $Matches[1]
+    }
     if ($cmbUploadAudience.SelectedIndex -eq 0) {
         Show-UploadError 'Choose whether this video is made for children.'
         return
@@ -266,6 +523,7 @@ function Start-SingleVideoUpload {
         "Title: $title",
         "Privacy: $privacyStatus",
         "Category: $($cmbUploadCategory.SelectedItem)",
+        "Language: $($cmbUploadLanguage.SelectedItem)",
         "Tags: $($tags.Count)",
         "Audience: $($cmbUploadAudience.SelectedItem)",
         "Notify subscribers: $($chkNotifySubscribers.Checked)",
@@ -312,6 +570,7 @@ function Start-SingleVideoUpload {
         privacy_status = $privacyStatus
         made_for_kids = $madeForKids
         notify_subscribers = [bool]$chkNotifySubscribers.Checked
+        default_language = $defaultLanguage
     }
     $json = $metadata | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText($metadataPath, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -719,9 +978,9 @@ $lblUploadDescription.AutoSize = $true
 $uploadForm.Controls.Add($lblUploadDescription)
 
 $lblUploadDescriptionCount = New-Object System.Windows.Forms.Label
-$lblUploadDescriptionCount.Text = '0 / 5,000'
-$lblUploadDescriptionCount.Location = New-Object System.Drawing.Point(670, 193)
-$lblUploadDescriptionCount.Size = New-Object System.Drawing.Size(90, 18)
+$lblUploadDescriptionCount.Text = '0 / 5,000 bytes'
+$lblUploadDescriptionCount.Location = New-Object System.Drawing.Point(645, 193)
+$lblUploadDescriptionCount.Size = New-Object System.Drawing.Size(115, 18)
 $lblUploadDescriptionCount.TextAlign = [System.Drawing.ContentAlignment]::TopRight
 $lblUploadDescriptionCount.ForeColor = [System.Drawing.Color]::DimGray
 $uploadForm.Controls.Add($lblUploadDescriptionCount)
@@ -775,7 +1034,7 @@ $grpUploadSettings.Controls.Add($lblUploadCategory)
 
 $cmbUploadCategory = New-Object System.Windows.Forms.ComboBox
 $cmbUploadCategory.Location = New-Object System.Drawing.Point(17, 44)
-$cmbUploadCategory.Size = New-Object System.Drawing.Size(205, 23)
+$cmbUploadCategory.Size = New-Object System.Drawing.Size(175, 23)
 $cmbUploadCategory.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 foreach ($category in @(
     '20 | Gaming',
@@ -792,13 +1051,13 @@ $grpUploadSettings.Controls.Add($cmbUploadCategory)
 
 $lblUploadPrivacy = New-Object System.Windows.Forms.Label
 $lblUploadPrivacy.Text = 'Privacy'
-$lblUploadPrivacy.Location = New-Object System.Drawing.Point(239, 23)
+$lblUploadPrivacy.Location = New-Object System.Drawing.Point(207, 23)
 $lblUploadPrivacy.AutoSize = $true
 $grpUploadSettings.Controls.Add($lblUploadPrivacy)
 
 $cmbUploadPrivacy = New-Object System.Windows.Forms.ComboBox
-$cmbUploadPrivacy.Location = New-Object System.Drawing.Point(242, 44)
-$cmbUploadPrivacy.Size = New-Object System.Drawing.Size(115, 23)
+$cmbUploadPrivacy.Location = New-Object System.Drawing.Point(210, 44)
+$cmbUploadPrivacy.Size = New-Object System.Drawing.Size(105, 23)
 $cmbUploadPrivacy.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 [void]$cmbUploadPrivacy.Items.Add('Private')
 [void]$cmbUploadPrivacy.Items.Add('Unlisted')
@@ -806,15 +1065,30 @@ $cmbUploadPrivacy.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
 $cmbUploadPrivacy.SelectedIndex = 0
 $grpUploadSettings.Controls.Add($cmbUploadPrivacy)
 
+$lblUploadLanguage = New-Object System.Windows.Forms.Label
+$lblUploadLanguage.Text = 'Language'
+$lblUploadLanguage.Location = New-Object System.Drawing.Point(330, 23)
+$lblUploadLanguage.AutoSize = $true
+$grpUploadSettings.Controls.Add($lblUploadLanguage)
+
+$cmbUploadLanguage = New-Object System.Windows.Forms.ComboBox
+$cmbUploadLanguage.Location = New-Object System.Drawing.Point(333, 44)
+$cmbUploadLanguage.Size = New-Object System.Drawing.Size(100, 23)
+$cmbUploadLanguage.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+[void]$cmbUploadLanguage.Items.Add('(not set)')
+[void]$cmbUploadLanguage.Items.Add('en | English')
+$cmbUploadLanguage.SelectedIndex = 0
+$grpUploadSettings.Controls.Add($cmbUploadLanguage)
+
 $lblUploadAudience = New-Object System.Windows.Forms.Label
 $lblUploadAudience.Text = 'Audience (required)'
-$lblUploadAudience.Location = New-Object System.Drawing.Point(374, 23)
+$lblUploadAudience.Location = New-Object System.Drawing.Point(448, 23)
 $lblUploadAudience.AutoSize = $true
 $grpUploadSettings.Controls.Add($lblUploadAudience)
 
 $cmbUploadAudience = New-Object System.Windows.Forms.ComboBox
-$cmbUploadAudience.Location = New-Object System.Drawing.Point(377, 44)
-$cmbUploadAudience.Size = New-Object System.Drawing.Size(342, 23)
+$cmbUploadAudience.Location = New-Object System.Drawing.Point(451, 44)
+$cmbUploadAudience.Size = New-Object System.Drawing.Size(268, 23)
 $cmbUploadAudience.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 [void]$cmbUploadAudience.Items.Add('Choose...')
 [void]$cmbUploadAudience.Items.Add('No, it is not made for children')
@@ -854,6 +1128,12 @@ $uploadProgress = New-Object System.Windows.Forms.ProgressBar
 $uploadProgress.Location = New-Object System.Drawing.Point(20, 674)
 $uploadProgress.Size = New-Object System.Drawing.Size(740, 14)
 $uploadForm.Controls.Add($uploadProgress)
+
+$btnApplyDefaults = New-Object System.Windows.Forms.Button
+$btnApplyDefaults.Text = 'Restore defaults'
+$btnApplyDefaults.Location = New-Object System.Drawing.Point(20, 697)
+$btnApplyDefaults.Size = New-Object System.Drawing.Size(125, 30)
+$uploadForm.Controls.Add($btnApplyDefaults)
 
 $btnOpenUploadedVideo = New-Object System.Windows.Forms.Button
 $btnOpenUploadedVideo.Text = 'Open uploaded video'
@@ -1000,9 +1280,18 @@ $btnBrowseUpload.Add_Click({
     $dialog.Filter = 'Video files|*.mp4;*.mov;*.mkv;*.avi;*.wmv;*.m4v;*.webm;*.mpeg;*.mpg|All files|*.*'
     $dialog.Multiselect = $false
     if ($dialog.ShowDialog($uploadForm) -eq [System.Windows.Forms.DialogResult]::OK) {
-        $txtUploadFile.Text = $dialog.FileName
-        if ([string]::IsNullOrWhiteSpace($txtUploadTitle.Text)) {
-            $txtUploadTitle.Text = [System.IO.Path]::GetFileNameWithoutExtension($dialog.FileName)
+        $selectedPath = [System.IO.Path]::GetFullPath($dialog.FileName)
+        if ($script:LoadedDraftSourcePath -and -not [string]::Equals(
+            $selectedPath,
+            [System.IO.Path]::GetFullPath($script:LoadedDraftSourcePath),
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+            Clear-UploadDraftForNewVideo -NewVideoPath $selectedPath
+        } else {
+            $txtUploadFile.Text = $selectedPath
+            if ([string]::IsNullOrWhiteSpace($txtUploadTitle.Text)) {
+                $txtUploadTitle.Text = [System.IO.Path]::GetFileNameWithoutExtension($selectedPath)
+            }
         }
         if ($null -eq $script:UploadProcess) { $btnStartUpload.Enabled = $true }
         $btnOpenUploadedVideo.Enabled = $false
@@ -1014,13 +1303,16 @@ $txtUploadTitle.Add_TextChanged({
     $lblUploadTitleCount.Text = "$($txtUploadTitle.Text.Length) / 100"
 })
 $txtUploadDescription.Add_TextChanged({
-    $lblUploadDescriptionCount.Text = "$($txtUploadDescription.Text.Length) / 5,000"
+    $byteCount = Get-Utf8ByteCount $txtUploadDescription.Text
+    $lblUploadDescriptionCount.Text = "$byteCount / 5,000 bytes"
+    $lblUploadDescriptionCount.ForeColor = if ($byteCount -gt 5000) { [System.Drawing.Color]::Firebrick } else { [System.Drawing.Color]::DimGray }
 })
 $txtUploadTags.Add_TextChanged({
     $count = Get-UploadTagCharacterCount -Tags @(Get-UploadTags)
     $lblUploadTagsCount.Text = "$count / 500"
     $lblUploadTagsCount.ForeColor = if ($count -gt 500) { [System.Drawing.Color]::Firebrick } else { [System.Drawing.Color]::DimGray }
 })
+$btnApplyDefaults.Add_Click({ Apply-UploadDefaults })
 $btnStartUpload.Add_Click({ Start-SingleVideoUpload })
 $btnCancelUpload.Add_Click({
     if ($null -eq $script:UploadProcess -or $script:UploadProcess.HasExited) { return }
@@ -1071,15 +1363,36 @@ $form.Add_FormClosing({
     }
 })
 
+Apply-UploadDefaults
+
+$loadedDraft = $null
+if (-not [string]::IsNullOrWhiteSpace($DraftPath)) {
+    $loadedDraft = Read-UploadDraft -Path $DraftPath
+    Apply-UploadDraft -Draft $loadedDraft
+} elseif ($OpenUploadDialog) {
+    throw 'OpenUploadDialog requires DraftPath so generated metadata cannot be paired with the wrong video.'
+}
+
 if ($SmokeTest) {
     [void]$form.CreateControl()
     [void]$uploadForm.CreateControl()
-    if ($btnUploadOne.Text -ne 'Upload one video...' -or
-        $cmbUploadCategory.SelectedItem -ne '20 | Gaming' -or
-        $cmbUploadPrivacy.SelectedItem -ne 'Private' -or
-        $cmbUploadAudience.SelectedIndex -ne 0 -or
-        $chkNotifySubscribers.Checked) {
-        throw 'Upload UI defaults did not match the expected safe single-video configuration.'
+    if ($null -eq $loadedDraft) {
+        if ($btnUploadOne.Text -ne 'Upload one video...' -or
+            $cmbUploadCategory.SelectedItem -ne '20 | Gaming' -or
+            $cmbUploadPrivacy.SelectedItem -ne 'Private' -or
+            $cmbUploadLanguage.SelectedItem -ne 'en | English' -or
+            $cmbUploadAudience.SelectedIndex -ne 1 -or
+            $chkNotifySubscribers.Checked -or
+            $txtUploadTags.Text -ne 'CheatoVox, Cheato Vox' -or
+            -not [string]::IsNullOrEmpty($txtUploadDescription.Text)) {
+            throw 'Upload UI defaults did not match the expected safe single-video configuration.'
+        }
+    } elseif ($txtUploadFile.Text -ne $loadedDraft.source_path -or
+        $txtUploadTitle.Text -ne $loadedDraft.title -or
+        $txtUploadDescription.Text -ne $loadedDraft.description -or
+        $txtUploadTags.Text -ne (@($loadedDraft.tags) -join ', ') -or
+        $script:LoadedDraftSourceSha256 -ne $loadedDraft.source_sha256) {
+        throw 'Upload UI fields did not match the validated draft.'
     }
     $uploadForm.Dispose()
     $form.Dispose()
@@ -1087,5 +1400,8 @@ if ($SmokeTest) {
     return
 }
 
-$form.Add_Shown({ Start-SnapshotLoad })
+$form.Add_Shown({
+    Start-SnapshotLoad
+    if ($OpenUploadDialog) { [void]$uploadForm.ShowDialog($form) }
+})
 [void]$form.ShowDialog()

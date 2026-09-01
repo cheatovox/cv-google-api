@@ -20,21 +20,46 @@ Nothing is uploaded until **Upload one video...** is opened, all required fields
 are completed, **Upload one video** is clicked, and the final confirmation is
 accepted.
 
+The YouTube preparation workflow can open the same uploader directly with a
+validated JSON draft:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\ui.ps1 `
+  -DraftPath 'D:\Media\YouTubePrep\<job-id>\upload-draft.json' `
+  -OpenUploadDialog
+```
+
+The draft binds the generated fields to the source video's absolute path, byte
+length, and SHA-256. The UI verifies that fingerprint when the draft is loaded
+and again before showing the final upload confirmation. Browsing to a different
+video clears the generated title, description, and tags. Loading a draft never
+starts an upload by itself.
+
 ## Upload one video
 
 The uploader accepts one local file and these initial YouTube fields:
 
 - Title, limited to 100 characters.
-- Description, limited to 5,000 characters.
+- Description, limited to 5,000 UTF-8 bytes.
 - Comma-separated tags, limited by YouTube's combined 500-character rule.
 - Video category, defaulting to `20 | Gaming` for Cheato Vox.
 - Privacy, defaulting to `Private`.
-- The required made-for-children audience declaration; no answer is preselected.
+- Default language, set to English.
+- The required made-for-children audience declaration, defaulting to not made
+  for children.
 - Optional subscriber notification, off by default.
 
+The tracked `upload.defaults.json` pre-fills `CheatoVox` and `Cheato Vox` as
+brand tags, leaves the description blank, and supplies the other defaults above.
+These choices came from an aggregate review of 30 recent uploads: all used the
+Gaming category, 29 explicitly used the not-made-for-children setting, and 28
+declared English. Historical description reuse was content-specific, so no
+description boilerplate is applied. **Restore defaults** reapplies the file at
+any time; every field remains editable before upload.
+
 The confirmation dialog displays the exact file, size, title, privacy,
-category, tag count, audience choice, and notification choice before the worker
-contacts the upload endpoint.
+category, language, tag count, audience choice, and notification choice before
+the worker contacts the upload endpoint.
 
 Uploads use `videos.insert` with an 8 MB chunked, resumable media request and
 three client-library retries per chunk. Progress is displayed in the form. A
@@ -150,6 +175,17 @@ Each refresh performs only these calls:
 
 This avoids the broader and separately limited `search.list` endpoint. The UI
 does not enumerate additional channels, pages, playlists, or videos.
+
+Defaults can be reassessed manually with:
+
+```powershell
+.\.venv\Scripts\python.exe .\metadata_analysis.py --limit 30
+```
+
+That command is capped at one page of at most 50 uploads. At the default limit
+it makes three read calls and prints aggregate category, privacy, audience,
+language, tag-frequency, and description-pattern information. It does not save
+raw API responses, titles, descriptions, video IDs, or token data.
 
 Google references:
 

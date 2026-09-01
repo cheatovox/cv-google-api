@@ -203,12 +203,14 @@ class UploadTests(unittest.TestCase):
                 "privacy_status": "PRIVATE",
                 "made_for_kids": False,
                 "notify_subscribers": False,
+                "default_language": "en",
             }
         )
 
         self.assertEqual(normalized["title"], "One video")
         self.assertEqual(normalized["tags"], ["Cheato Vox", "gaming"])
         self.assertEqual(normalized["privacy_status"], "private")
+        self.assertEqual(normalized["default_language"], "en")
 
     def test_rejects_tags_over_combined_limit(self):
         with self.assertRaisesRegex(YouTubeClientError, "500 characters"):
@@ -246,6 +248,7 @@ class UploadTests(unittest.TestCase):
                     "privacy_status": "private",
                     "made_for_kids": False,
                     "notify_subscribers": False,
+                    "default_language": "en",
                 },
                 events_file=events_file,
                 media_factory=media_factory,
@@ -255,6 +258,7 @@ class UploadTests(unittest.TestCase):
             self.assertEqual(result["id"], "new-video")
             self.assertEqual(insert["part"], "snippet,status")
             self.assertEqual(insert["body"]["snippet"]["categoryId"], "20")
+            self.assertEqual(insert["body"]["snippet"]["defaultLanguage"], "en")
             self.assertFalse(insert["body"]["status"]["selfDeclaredMadeForKids"])
             self.assertFalse(insert["notifySubscribers"])
             self.assertTrue(media_arguments["resumable"])
@@ -284,6 +288,52 @@ class UploadTests(unittest.TestCase):
                     },
                     cancel_file=cancel_file,
                 )
+
+    def test_rejects_utf8_description_over_byte_limit(self):
+        with self.assertRaisesRegex(YouTubeClientError, "5,000 UTF-8 bytes"):
+            validate_upload_metadata(
+                {
+                    "title": "One video",
+                    "description": "é" * 2501,
+                    "tags": [],
+                    "category_id": "20",
+                    "privacy_status": "private",
+                    "made_for_kids": False,
+                }
+            )
+
+    def test_rejects_angle_brackets_in_metadata(self):
+        for field, value in (("title", "Bad <title"), ("description", "Bad > description")):
+            metadata = {
+                "title": "One video",
+                "description": "Description",
+                "tags": [],
+                "category_id": "20",
+                "privacy_status": "private",
+                "made_for_kids": False,
+            }
+            metadata[field] = value
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(YouTubeClientError, "cannot contain"):
+                    validate_upload_metadata(metadata)
+
+
+class DefaultFileTests(unittest.TestCase):
+    def test_tracked_upload_defaults_are_safe_and_valid(self):
+        defaults_path = Path(__file__).resolve().parents[1] / "upload.defaults.json"
+        defaults = json.loads(defaults_path.read_text(encoding="utf-8"))
+
+        normalized = validate_upload_metadata(
+            {"title": "Validation title", **defaults}
+        )
+
+        self.assertEqual(normalized["category_id"], "20")
+        self.assertEqual(normalized["privacy_status"], "private")
+        self.assertFalse(normalized["made_for_kids"])
+        self.assertFalse(normalized["notify_subscribers"])
+        self.assertEqual(normalized["default_language"], "en")
+        self.assertEqual(normalized["tags"], ["CheatoVox", "Cheato Vox"])
+        self.assertEqual(normalized["description"], "")
 
 
 if __name__ == "__main__":
